@@ -1,0 +1,132 @@
+#!/bin/bash
+# SPDX-License-Identifier: ISC
+
+# Stop MITM on the first SSH connection, on any VPS/cloud provider.
+#
+# We inject a temporary SSH host (private) key via cloud-init, and trust that
+# temporary SSH host key just long enough to generate and retrieve the "real"
+# (long-term) SSH host keys.
+#
+# For a longer introduction and a security analysis, see
+# https://www.joachimschipper.nl/ssh-init-vm.html.
+
+# Copyright 2026 Joachim Schipper <joachim@joachimschipper.nl>
+#
+# Permission to use, copy, modify, and distribute this software for any purpose
+# with or without fee is hereby granted, provided that the above copyright
+# notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+# REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+# AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+# INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+# LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+# OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+# PERFORMANCE OF THIS SOFTWARE.
+
+set -euo pipefail
+
+# Set to any non-empty string to enable debug output. (You also want bash -x.)
+: "${DEBUG:=}"
+
+if [ "$#" -lt 2 ]; then
+	cat >&2 <<EOF
+Usage: $(basename "$0") hostname create-cmd [create-args...] [-- [ssh-args...]]
+
+In create-args, %u is replaced with a path to the generated cloud-config.yaml.
+
+Examples:
+
+    [ssh-keygen -f ~/.ssh/known_hosts -R fully.qualified.host.name &&]
+    $(basename "$0") fully.qualified.host.name hcloud server create --name fully.qualified.host.name --image ubuntu-24.04 --type cx23 --location nbg1 --ssh-key key-at-hetzner --ssh-key other-key-at-hetzner --user-data-from-file %u
+
+    [ssh-keygen -f ~/.ssh/known_hosts -R fully.qualified.host.name &&]
+    $(basename "$0") fully.qualified.host.name hcloud server rebuild --image ubuntu-24.04 --user-data-from-file %u fully.qualified.host.name -- lsb_release -a
+
+The last example requires hcloud-cli v1.61.0 (23 Jan 2026) or newer, for
+"hcloud server rebuild [...] --user-data-from-file".
+
+With hcloud, $(basename "$0") creates a connection even if DNS for <hostname>
+has not been set up yet. To get the same behavior for another create-cmd, write
+"IPv4: <ip>" or "IPv6: <ip>" to stdout; the first <ip> seen is used.
+EOF
+
+	# Specifically, "hcloud server rebuild" needs
+	# https://github.com/hetznercloud/cli/commit/eb81121547ec7c0bdc582b9ccb22d95823629826
+	#
+	# To install a newer hcloud-cli:
+	# curl -fsSLO https://github.com/hetznercloud/cli/releases/download/v1.62.2/hcloud-cli_1.62.2_amd64.deb && sudo dpkg -i hcloud-cli*.deb
+
+	exit 127
+fi
+
+tmpdir=$(mktemp -td cloud-config.XXXXXXXXXX)
+
+if [ -n "$DEBUG" ]; then
+	echo "tmpdir=$tmpdir, intentionally not cleaned up"
+else
+	# shellcheck disable=SC2317
+	cleanup() { rm -rf "$tmpdir"; }
+	trap cleanup EXIT
+fi
+
+# Parse arguments
+hostname="$1"
+shift
+create=()
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+	create+=("${1//%u/$tmpdir/cloud-config.yaml}")
+	shift
+done
+shift || true  # "$@" is now exactly ssh-args
+
+# Generate a temporary host key.
+#
+# Design note: we inject ECDSA because it's supported even in FIPS 140-2 mode
+# (Ed25519 is not), and because ECDSA is faster than RSA.
+#
+# Design note: cloud-init won't generate keys (so we need "ssh-keygen -A"
+# below), because cloud-init ignores ssh_genkeytypes if ssh_keys is given:
+# https://github.com/canonical/cloud-init/blob/26.1/cloudinit/config/cc_ssh.py#L155
+ssh-keygen -t ecdsa -f "$tmpdir/ssh_host_ecdsa_key" -N '' -C "temporary host key for $hostname" -q
+cat > "$tmpdir"/cloud-config.yaml <<EOF
+#cloud-config
+ssh_keys:
+  ecdsa_private: |
+$(sed -e 's/^/    /' "$tmpdir/ssh_host_ecdsa_key")
+  ecdsa_public: $(cat "$tmpdir/ssh_host_ecdsa_key.pub")
+EOF
+
+"${create[@]}" | tee "$tmpdir/create.out"
+# Design note: DNS may not be set up yet, so we set up for "ssh $hostname" but
+# try to find an IP to connect to. "hcloud server ssh" also connects by IP:
+# https://github.com/hetznercloud/cli/blob/v1.62.2/internal/cmd/server/ssh.go#L52
+connect_to="$(awk '/^IPv[46]:/ { print $2; exit }' "$tmpdir/create.out")"
+: "${connect_to:=$hostname}"
+
+# Generate additional host keys. Also, wait for the VM to come up.
+#
+# Design note: we use ssh -n to preserve stdin until the final ssh [...] "$@".
+{ echo -n "$hostname "; cat "$tmpdir/ssh_host_ecdsa_key.pub"; } > "$tmpdir/known_hosts"
+ssh ${DEBUG:+-v} -no StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmpdir/known_hosts" -o HostKeyAlias="${hostname}" -o ControlPath=none -o ConnectTimeout=5 -o ConnectionAttempts=120 "root@${connect_to}" "${DEBUG:+ls /etc/ssh && }ssh-keygen -A"
+
+# Update $tmpdir/known_hosts to include the host keys we just generated.
+#
+# Design note: this is a paranoid, works-everywhere design; for background, see
+# https://www.joachimschipper.nl/ssh-init-vm.html#hacking-the-vm. We _could_
+# skip the ssh invocation(s) below by having the VM tell us which keys it
+# generated (e.g. add "... && cat /etc/ssh/ssh_host_*.pub" | sed -e
+# "s/^/$hostname /" > "$tmpdir/known_hosts".) However, that exposes the OpenSSH
+# known_hosts parser to output from the not-necessarily-trusted VM, allows the
+# VM to write public keys for which it doesn't actually hold the private key,
+# and (in the second case) entirely skips OpenSSH's known_hosts handling
+# (including HashKnownHosts, locking, etc.)
+ssh ${DEBUG:+-v} -no StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmpdir/known_hosts" -o HostKeyAlias="${hostname}" -o UpdateHostKeys=yes -o ControlPath=none "root@${connect_to}" "${DEBUG:+ls /etc/ssh && }rm /etc/ssh/ssh_host_ecdsa_key /etc/ssh/ssh_host_ecdsa_key.pub && ssh-keygen -A"
+
+# Updates "real" known_hosts.
+#
+# Design note: the temporary host key is never included in "real" known_hosts.
+known_hosts_files="$(ssh -G "$hostname" | sed -ne 's/^userknownhostsfile //p')"
+ssh ${DEBUG:+-v} -o StrictHostKeyChecking=yes -o HostKeyAlias="${hostname}" -o UpdateHostKeys=yes -o UserKnownHostsFile="$known_hosts_files $tmpdir/known_hosts" "root@${connect_to}" "$@"
+
+exit 0
