@@ -72,13 +72,22 @@ fi
 
 # Parse arguments
 hostname="$1"
-shift
-create=()
+create_cmd="$2"
+shift 2
+create_args=()
+seen_cloud_config=
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-	create+=("${1//%u/$tmpdir/cloud-config.yaml}")
+	create_args+=("${1//%u/${tmpdir}/cloud-config.yaml}")
+	if [ "$1" != "${create_args[${#create_args[@]} - 1]}" ]; then
+		seen_cloud_config=y
+	fi
 	shift
 done
 shift || true  # "$@" is now exactly ssh-args
+if [ -z "$seen_cloud_config" ]; then
+	echo 'Error: no %u in create-args - cannot inject cloud-config.yaml' >&2
+	exit 127
+fi
 
 # Generate a temporary host key.
 #
@@ -97,7 +106,7 @@ $(sed -e 's/^/    /' "$tmpdir/ssh_host_ecdsa_key")
   ecdsa_public: $(cat "$tmpdir/ssh_host_ecdsa_key.pub")
 EOF
 
-"${create[@]}" | tee "$tmpdir/create.out"
+"${create_cmd}" "${create_args[@]}" | tee "$tmpdir/create.out"
 # Design note: DNS may not be set up yet, so we set up for "ssh $hostname" but
 # try to find an IP to connect to. "hcloud server ssh" also connects by IP:
 # https://github.com/hetznercloud/cli/blob/v1.62.2/internal/cmd/server/ssh.go#L52
