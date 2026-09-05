@@ -119,8 +119,8 @@ ssh ${DEBUG:+-v} -no StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmpdir/kn
 # "s/^/$hostname /" > "$tmpdir/known_hosts".) However, that exposes the OpenSSH
 # known_hosts parser to output from the not-necessarily-trusted VM, allows the
 # VM to write public keys for which it doesn't actually hold the private key,
-# and (in the second case) entirely skips OpenSSH's known_hosts handling
-# (including HashKnownHosts, locking, etc.)
+# and entirely skips OpenSSH's known_hosts handling (including HashKnownHosts,
+# locking, etc.)
 ssh ${DEBUG:+-v} -no StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmpdir/known_hosts" -o HostKeyAlias="${hostname}" -o UpdateHostKeys=yes -o ControlPath=none "root@${connect_to}" "${DEBUG:+ls /etc/ssh && }rm /etc/ssh/ssh_host_ecdsa_key /etc/ssh/ssh_host_ecdsa_key.pub && ssh-keygen -A"
 
 # Updates "real" known_hosts.
