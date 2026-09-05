@@ -60,7 +60,7 @@ EOF
 	exit 127
 fi
 
-tmpdir=$(mktemp -td cloud-config.XXXXXXXXXX)
+tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/cloud-config.XXXXXXXXXX")"
 
 if [ -n "$DEBUG" ]; then
 	echo "tmpdir=$tmpdir, intentionally not cleaned up"
